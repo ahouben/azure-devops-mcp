@@ -7,6 +7,7 @@ import { z } from "zod";
 import { WikiPagesBatchRequest } from "azure-devops-node-api/interfaces/WikiInterfaces.js";
 import { apiVersion } from "../utils.js";
 import { buildAuthorizationHeader } from "../shared/server-context.js";
+import { logger } from "../logger.js";
 
 const WIKI_TOOLS = {
   list_wikis: "wiki_list_wikis",
@@ -16,6 +17,49 @@ const WIKI_TOOLS = {
   get_wiki_page_content: "wiki_get_page_content",
   create_or_update_page: "wiki_create_or_update_page",
 };
+
+const WIKI_PAGE_API_VERSIONS = ["7.1", "7.0"] as const;
+
+interface WikiApiResponse {
+  response: Response;
+  errorText?: string;
+}
+
+async function fetchWikiApiWithVersionFallback(buildUrl: (version: string) => string, init: RequestInit, allowUnreadableConflictBody = false): Promise<WikiApiResponse> {
+  for (const version of WIKI_PAGE_API_VERSIONS) {
+    const response = await fetch(buildUrl(version), init);
+    let errorText: string | undefined;
+    if (!response.ok) {
+      try {
+        errorText = await response.text();
+      } catch (error) {
+        if (!allowUnreadableConflictBody || (response.status !== 409 && response.status !== 500)) {
+          throw error;
+        }
+        logger.error(`Failed to read wiki create response (${response.status}); proceeding with existing-page handling:`, error);
+      }
+    }
+
+    if (!shouldRetryWithOlderWikiApiVersion(response.status, errorText) || version === WIKI_PAGE_API_VERSIONS[WIKI_PAGE_API_VERSIONS.length - 1]) {
+      return { response, errorText };
+    }
+  }
+
+  throw new Error("Wiki request could not be executed");
+}
+
+function shouldRetryWithOlderWikiApiVersion(status: number, errorText: string | undefined): boolean {
+  if (status < 400 || !errorText) {
+    return false;
+  }
+
+  const normalizedError = errorText.toLowerCase();
+  const mentionsApiVersion = normalizedError.includes("api-version") || normalizedError.includes("api version") || normalizedError.includes("resource version");
+  const reportsUnsupportedVersion =
+    normalizedError.includes("requested") || normalizedError.includes("not supported") || normalizedError.includes("unsupported") || normalizedError.includes("server supports");
+
+  return mentionsApiVersion && reportsUnsupportedVersion;
+}
 
 function configureWikiTools(server: McpServer, tokenProvider: () => Promise<string>, connectionProvider: () => Promise<WebApi>, userAgentProvider: () => string) {
   server.tool(
@@ -233,13 +277,16 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
             try {
               const accessToken = await tokenProvider();
               const baseUrl = connection.serverUrl.replace(/\/$/, "");
-              const restUrl = `${baseUrl}/${resolvedProject}/_apis/wiki/wikis/${resolvedWiki}/pages/${parsed.pageId}?includeContent=true&api-version=7.1`;
-              const resp = await fetch(restUrl, {
-                headers: {
-                  "Authorization": buildAuthorizationHeader(accessToken),
-                  "User-Agent": userAgentProvider(),
-                },
-              });
+              const pageResult = await fetchWikiApiWithVersionFallback(
+                (version) => `${baseUrl}/${resolvedProject}/_apis/wiki/wikis/${resolvedWiki}/pages/${parsed.pageId}?includeContent=true&api-version=${version}`,
+                {
+                  headers: {
+                    "Authorization": buildAuthorizationHeader(accessToken),
+                    "User-Agent": userAgentProvider(),
+                  },
+                }
+              );
+              const resp = pageResult.response;
               if (resp.ok) {
                 const json = await resp.json();
                 if (json && typeof json.content === "string") {
@@ -303,19 +350,25 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
         // Build the URL for the wiki page API with version descriptor
         const baseUrl = connection.serverUrl;
         const projectParam = project || "";
-        const url = `${baseUrl}/${projectParam}/_apis/wiki/wikis/${wikiIdentifier}/pages?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(branch)}&api-version=7.1`;
+        const buildWikiPageUrl = (version: string) =>
+          `${baseUrl}/${projectParam}/_apis/wiki/wikis/${wikiIdentifier}/pages?path=${encodedPath}&versionDescriptor.versionType=branch&versionDescriptor.version=${encodeURIComponent(branch)}&api-version=${version}`;
 
         // First, try to create a new page (PUT without ETag)
         try {
-          const createResponse = await fetch(url, {
-            method: "PUT",
-            headers: {
-              "Authorization": buildAuthorizationHeader(accessToken),
-              "Content-Type": "application/json",
-              "User-Agent": userAgentProvider(),
+          const createResult = await fetchWikiApiWithVersionFallback(
+            buildWikiPageUrl,
+            {
+              method: "PUT",
+              headers: {
+                "Authorization": buildAuthorizationHeader(accessToken),
+                "Content-Type": "application/json",
+                "User-Agent": userAgentProvider(),
+              },
+              body: JSON.stringify({ content: content }),
             },
-            body: JSON.stringify({ content: content }),
-          });
+            true
+          );
+          const createResponse = createResult.response;
 
           if (createResponse.ok) {
             const result = await createResponse.json();
@@ -336,13 +389,14 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
 
             if (!currentEtag) {
               // Fetch current page to get ETag
-              const getResponse = await fetch(url, {
+              const getResult = await fetchWikiApiWithVersionFallback(buildWikiPageUrl, {
                 method: "GET",
                 headers: {
                   "Authorization": buildAuthorizationHeader(accessToken),
                   "User-Agent": userAgentProvider(),
                 },
               });
+              const getResponse = getResult.response;
 
               if (getResponse.ok) {
                 currentEtag = getResponse.headers.get("etag") || getResponse.headers.get("ETag") || undefined;
@@ -358,7 +412,7 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
             }
 
             // Now update the existing page with ETag
-            const updateResponse = await fetch(url, {
+            const updateResult = await fetchWikiApiWithVersionFallback(buildWikiPageUrl, {
               method: "PUT",
               headers: {
                 "Authorization": buildAuthorizationHeader(accessToken),
@@ -368,6 +422,7 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
               },
               body: JSON.stringify({ content: content }),
             });
+            const updateResponse = updateResult.response;
 
             if (updateResponse.ok) {
               const result = await updateResponse.json();
@@ -380,12 +435,10 @@ function configureWikiTools(server: McpServer, tokenProvider: () => Promise<stri
                 ],
               };
             } else {
-              const errorText = await updateResponse.text();
-              throw new Error(`Failed to update page (${updateResponse.status}): ${errorText}`);
+              throw new Error(`Failed to update page (${updateResponse.status}): ${updateResult.errorText ?? ""}`);
             }
           } else {
-            const errorText = await createResponse.text();
-            throw new Error(`Failed to create page (${createResponse.status}): ${errorText}`);
+            throw new Error(`Failed to create page (${createResponse.status}): ${createResult.errorText ?? ""}`);
           }
         } catch (fetchError) {
           throw fetchError;

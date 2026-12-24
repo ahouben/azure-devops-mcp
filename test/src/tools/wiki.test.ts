@@ -5,6 +5,11 @@ import { describe, expect, it } from "@jest/globals";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebApi } from "azure-devops-node-api";
 import { configureWikiTools } from "../../../src/tools/wiki";
+import { logger } from "../../../src/logger";
+
+jest.mock("../../../src/logger.js", () => ({
+  logger: { error: jest.fn() },
+}));
 
 jest.mock("../../../src/shared/server-context.js", () => ({
   buildAuthorizationHeader: (token: string) => `Bearer ${token}`,
@@ -692,6 +697,34 @@ describe("configureWikiTools", () => {
       expect(result.content[0].text).toContain("Page Title");
     });
 
+    it("should retry page ID lookups with API version 7.0", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_get_page_content");
+      if (!call) throw new Error("wiki_get_page_content tool not registered");
+      const [, , , handler] = call;
+      (tokenProvider as jest.Mock).mockResolvedValueOnce("abc");
+
+      const mockFetch = jest.fn();
+      global.fetch = mockFetch as typeof fetch;
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 500,
+          text: async () => "The requested API version 7.1 is unsupported.",
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({ content: "# Legacy page" }),
+        });
+
+      const result = await handler({ url: "https://dev.azure.com/org/project/_wiki/wikis/myWiki/123/Page-Title" });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining("api-version=7.1"), expect.any(Object));
+      expect(mockFetch).toHaveBeenNthCalledWith(2, expect.stringContaining("api-version=7.0"), expect.any(Object));
+      expect(result.content[0].text).toContain("Legacy page");
+    });
+
     it("should fallback to getPageText when REST call lacks content but returns path (root path fallback)", async () => {
       configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
       const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_get_page_content");
@@ -779,6 +812,7 @@ describe("configureWikiTools", () => {
       mockFetch.mockResolvedValueOnce({
         ok: false,
         status: 404,
+        text: async () => "Page not found",
       });
 
       const url = "https://dev.azure.com/org/project/_wiki/wikis/myWiki/999/NonExistent-Page";
@@ -938,6 +972,101 @@ describe("configureWikiTools", () => {
       expect(result.isError).toBeUndefined();
     });
 
+    it("should retry page creation with API version 7.0", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () => "The requested API version 7.1 is not supported.",
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: jest.fn().mockResolvedValue({ path: "/Home", id: 123 }),
+        });
+
+      const result = await handler({
+        wikiIdentifier: "wiki1",
+        path: "/Home",
+        content: "# Welcome",
+        project: "proj1",
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(mockFetch).toHaveBeenNthCalledWith(1, expect.stringContaining("api-version=7.1"), expect.any(Object));
+      expect(mockFetch).toHaveBeenNthCalledWith(2, expect.stringContaining("api-version=7.0"), expect.any(Object));
+      expect(result.content[0].text).toContain("Successfully created wiki page at path: /Home");
+    });
+
+    it("should report a fallback failure without retrying API version 7.0 again", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+
+      mockFetch
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () => "The requested API version 7.1 is not supported.",
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: jest.fn().mockResolvedValue("Invalid wiki page request"),
+        });
+
+      const result = await handler({
+        wikiIdentifier: "wiki1",
+        path: "/Home",
+        content: "# Welcome",
+        project: "proj1",
+      });
+
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Failed to create page (400): Invalid wiki page request");
+    });
+
+    it("should not retry an unrelated request error", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 400, text: async () => "Invalid page path" });
+
+      const result = await handler({ wikiIdentifier: "wiki1", project: "proj1", path: "/Home", content: "content" });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Failed to create page (400): Invalid page path");
+    });
+
+    it("should retry the ETag lookup and update with 7.0 when necessary", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+      const unsupported = () => ({ ok: false, status: 400, text: async () => "The requested API version 7.1 is not supported." });
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status: 409, text: async () => "Page exists" })
+        .mockResolvedValueOnce(unsupported())
+        .mockResolvedValueOnce({ ok: true, headers: { get: () => '"etag"' } })
+        .mockResolvedValueOnce(unsupported())
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ path: "/Home" }) });
+
+      const result = await handler({ wikiIdentifier: "wiki1", project: "proj1", path: "/Home", content: "content" });
+
+      expect(mockFetch).toHaveBeenCalledTimes(5);
+      expect(mockFetch.mock.calls.map(([url]) => new URL(url).searchParams.get("api-version"))).toEqual(["7.1", "7.1", "7.0", "7.1", "7.0"]);
+      expect(mockFetch.mock.calls[4][1].headers["If-Match"]).toBe('"etag"');
+      expect(result.content[0].text).toContain("Successfully updated wiki page");
+    });
+
     it("should update an existing wiki page with ETag", async () => {
       configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
       const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
@@ -947,6 +1076,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -982,6 +1112,40 @@ describe("configureWikiTools", () => {
       expect(mockFetch).toHaveBeenCalledTimes(3);
       expect(result.content[0].text).toContain("Successfully updated wiki page at path: /Home");
       expect(result.isError).toBeUndefined();
+    });
+
+    it.each([409, 500])("should continue existing-page handling when a %i response body cannot be read", async (status) => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+      const readError = new Error("Response stream interrupted");
+      const logError = jest.spyOn(logger, "error").mockImplementation(() => logger);
+      mockFetch
+        .mockResolvedValueOnce({ ok: false, status, text: jest.fn().mockRejectedValue(readError) })
+        .mockResolvedValueOnce({ ok: true, headers: { get: () => '"etag"' } })
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ path: "/Home" }) });
+
+      const result = await handler({ wikiIdentifier: "wiki1", project: "proj1", path: "/Home", content: "content" });
+
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+      expect(mockFetch.mock.calls[2][1].headers["If-Match"]).toBe('"etag"');
+      expect(result.content[0].text).toContain("Successfully updated wiki page");
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining(`(${status})`), readError);
+    });
+
+    it("should report unreadable non-conflict error responses", async () => {
+      configureWikiTools(server, tokenProvider, connectionProvider, userAgentProvider);
+      const call = (server.tool as jest.Mock).mock.calls.find(([toolName]) => toolName === "wiki_create_or_update_page");
+      if (!call) throw new Error("wiki_create_or_update_page tool not registered");
+      const [, , , handler] = call;
+      mockFetch.mockResolvedValueOnce({ ok: false, status: 400, text: jest.fn().mockRejectedValue(new Error("Response stream interrupted")) });
+
+      const result = await handler({ wikiIdentifier: "wiki1", project: "proj1", path: "/Home", content: "content" });
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain("Response stream interrupted");
     });
 
     it("should handle API errors correctly", async () => {
@@ -1039,6 +1203,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -1088,6 +1253,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -1138,6 +1304,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -1179,6 +1346,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockUpdateResponse = {
@@ -1229,6 +1397,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -1267,6 +1436,7 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
@@ -1397,11 +1567,13 @@ describe("configureWikiTools", () => {
       const mockCreateResponse = {
         ok: false,
         status: 409, // Conflict - page exists
+        text: async () => "Page exists",
       };
 
       const mockGetResponse = {
         ok: false, // GET fails
         status: 404,
+        text: async () => "Page not found",
       };
 
       mockFetch
